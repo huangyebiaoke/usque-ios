@@ -21,9 +21,9 @@
 - 网络切换自动恢复（Wi-Fi/蜂窝切换不断线重连）
 - 无 App Group 也能用：配置存主 App 容器，启动时传给扩展（企业签描述文件常缺 App Group）
 - 深色模式，UI 配色与原项目 Flutter 版一致
-- 链式代理：SOCKS5 / HTTP 上游出口（可选账号密码），流量先经 WARP 再经代理出去；账号页「链式代理」卡片设置，改后断开重连生效
+- 链式代理：SOCKS5 / HTTP 上游出口（可选账号密码）或 VPNGate（OpenVPN），流量先经 WARP 再经代理/VPNGate 服务器出去；账号页「链式代理」卡片设置，VPNGate 服务器列表在主 App 拉取（上游镜像池），扩展只接收选定服务器的配置，改后断开重连生效
 
-不做的（扩展约 50MB 内存上限 + iOS 平台限制）：OpenVPN/WireGuard 链式出口、VPNGate、Proton、分应用代理、SOCKS5/HTTP 前端、路由规则 UI。
+不做的（扩展约 50MB 内存上限 + iOS 平台限制）：WireGuard 链式出口、Proton、分应用代理、SOCKS5/HTTP 前端、路由规则 UI。
 
 ## 下载安装
 
