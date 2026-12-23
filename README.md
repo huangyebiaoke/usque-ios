@@ -4,6 +4,13 @@
 
 *Unofficial iOS port of [Usque](https://github.com/GeorgeXie2333/usque-app), a Cloudflare WARP MASQUE client. SwiftUI + PacketTunnel extension hosting the Rust engine via a small C ABI crate. Verified on a real iPhone. Not affiliated with Cloudflare.*
 
+## 截图
+
+<p align="center">
+  <img src="docs/screenshots/connect.jpg" width="300" alt="连接页" />
+  <img src="docs/screenshots/account.jpg" width="300" alt="账号页" />
+</p>
+
 ## 功能
 
 - 免费 WARP：首次连接自动注册账号，一键连接
