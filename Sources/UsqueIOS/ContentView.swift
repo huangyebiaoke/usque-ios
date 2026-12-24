@@ -437,6 +437,7 @@ private struct AccountView: View {
     @State private var vpngateLoading = false
     @State private var vpngateError: String?
     @State private var vpngateCountryFilter = "全部"
+    @AppStorage("vpngateSortOrder") private var vpngateSortRaw = VpnGateSort.score.rawValue
     @State private var chainPortText = String(ChainSettingsStore.load().port)
 
     private enum Field: Hashable {
@@ -726,10 +727,15 @@ private struct AccountView: View {
         ["全部"] + Array(Set(vpngateServers.map(\.countryCode))).sorted()
     }
 
+    private var vpngateSort: VpnGateSort {
+        VpnGateSort(rawValue: vpngateSortRaw) ?? .score
+    }
+
     private var vpngateFilteredServers: [VpnGateServer] {
-        vpngateCountryFilter == "全部"
+        let filtered = vpngateCountryFilter == "全部"
             ? vpngateServers
             : vpngateServers.filter { $0.countryCode == vpngateCountryFilter }
+        return vpngateSort.sorted(filtered)
     }
 
     @ViewBuilder
@@ -758,6 +764,17 @@ private struct AccountView: View {
                     }
                     .pickerStyle(.menu)
                 }
+            }
+            if !vpngateServers.isEmpty {
+                Picker("排序", selection: $vpngateSortRaw) {
+                    ForEach(VpnGateSort.allCases) { sort in
+                        Text(sort.label).tag(sort.rawValue)
+                    }
+                }
+                .pickerStyle(.segmented)
+                Text(vpngateSort.caption)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
             if let vpngateError {
                 Text(vpngateError)

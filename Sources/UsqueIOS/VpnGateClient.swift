@@ -15,10 +15,10 @@ struct VpnGateServer: Identifiable, Equatable {
     let ip: String
     let countryCode: String
     let countryName: String
-    let score: Int
+    let score: Int?
     let pingMs: Int?
-    let speedBps: Int64
-    let sessions: Int
+    let speedBps: Int64?
+    let sessions: Int?
     let verified: Bool
     let configPath: String
     let dataCommit: String
@@ -30,12 +30,78 @@ struct VpnGateServer: Identifiable, Equatable {
     var detailText: String {
         var parts = [countryName, ip]
         if let pingMs { parts.append("\(pingMs) ms") }
-        if speedBps > 0 {
+        if let speedBps, speedBps > 0 {
             parts.append(String(format: "%.0f Mbps", Double(speedBps) / 1_000_000))
         }
-        parts.append("\(sessions) 会话")
+        if let sessions { parts.append("\(sessions) 会话") }
         if verified { parts.append("已验证") }
         return parts.joined(separator: " · ")
+    }
+}
+
+/// Sort orders for the VPNGate server list. Raw values are persisted
+/// (AppStorage) so the choice survives relaunch. Servers missing the
+/// sorted metric always go last; ties break verified-first, then by
+/// score. Sessions sort ascending — fewer sessions means a less
+/// loaded server.
+enum VpnGateSort: String, CaseIterable, Identifiable {
+    case score
+    case bandwidth
+    case sessions
+    case ping
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .score: return "评分"
+        case .bandwidth: return "带宽↓"
+        case .sessions: return "会话↑"
+        case .ping: return "延迟↑"
+        }
+    }
+
+    var caption: String {
+        switch self {
+        case .score: return "按综合评分排序，已验证优先"
+        case .bandwidth: return "按带宽从高到低排序"
+        case .sessions: return "按会话数从少到多排序（人少优先）"
+        case .ping: return "按延迟从低到高排序"
+        }
+    }
+
+    func sorted(_ servers: [VpnGateServer]) -> [VpnGateServer] {
+        servers.sorted { a, b in
+            switch self {
+            case .score:
+                if a.verified != b.verified { return a.verified }
+                if a.score != b.score { return isBefore(a.score, b.score, ascending: false) }
+            case .bandwidth:
+                if a.speedBps != b.speedBps {
+                    return isBefore(a.speedBps, b.speedBps, ascending: false)
+                }
+            case .sessions:
+                if a.sessions != b.sessions {
+                    return isBefore(a.sessions, b.sessions, ascending: true)
+                }
+            case .ping:
+                if a.pingMs != b.pingMs {
+                    return isBefore(a.pingMs, b.pingMs, ascending: true)
+                }
+            }
+            if a.verified != b.verified { return a.verified }
+            if a.score != b.score { return isBefore(a.score, b.score, ascending: false) }
+            return a.hostname < b.hostname
+        }
+    }
+
+    /// Nil (missing metric) always sorts after any present value.
+    private func isBefore<T: Comparable>(_ a: T?, _ b: T?, ascending: Bool) -> Bool {
+        switch (a, b) {
+        case let (a?, b?): return ascending ? a < b : a > b
+        case (_?, nil): return true
+        case (nil, _?), (nil, nil): return false
+        }
     }
 }
 
@@ -46,8 +112,10 @@ enum VpnGateClient {
         "https://cdn.jsdelivr.net/gh/GeorgeXie2333/vpngate-list-mirror@"
 
     /// Fetch the directory and return present, usable servers sorted by
-    /// score (verified first). Caps the list so the UI stays light.
-    static func fetchServers(limit: Int = 60) async throws -> [VpnGateServer] {
+    /// score (verified first). The cap sits well above the live pool
+    /// size (~100 present servers) so bandwidth/session/ping sorts in
+    /// the UI see the whole pool, not just the top-scored slice.
+    static func fetchServers(limit: Int = 300) async throws -> [VpnGateServer] {
         let index = try await getJSON(IndexResponse.self, url: indexURL)
         let serversURL = baseURL + index.dataCommit + "/pool/servers.json"
         let directory = try await getJSON(DirectoryResponse.self, url: serversURL)
@@ -59,19 +127,15 @@ enum VpnGateClient {
                 ip: wire.ip,
                 countryCode: wire.countryCode ?? "??",
                 countryName: wire.countryName ?? wire.countryCode ?? "未知",
-                score: wire.score ?? 0,
+                score: wire.score,
                 pingMs: wire.pingMs,
-                speedBps: wire.speedBps ?? 0,
-                sessions: wire.numVpnSessions ?? 0,
+                speedBps: wire.speedBps,
+                sessions: wire.numVpnSessions,
                 verified: wire.vpnProbe?.status == "verified",
                 configPath: config.path,
                 dataCommit: index.dataCommit)
         }
-        return Array(
-            servers.sorted {
-                if $0.verified != $1.verified { return $0.verified }
-                return $0.score > $1.score
-            }.prefix(limit))
+        return Array(VpnGateSort.score.sorted(servers).prefix(limit))
     }
 
     /// Download one server's OpenVPN config text.
