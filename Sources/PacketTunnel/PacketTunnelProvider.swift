@@ -114,6 +114,18 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         }
     }
 
+    /// The device slept: timers (QUIC keepalive) were suspended and
+    /// the UDP NAT mapping may be gone, so the MASQUE session is
+    /// likely dead even though nothing reported an error. Ask the
+    /// engine to recover proactively instead of waiting for the
+    /// 90-second idle timeout / first failed packet after wake --
+    /// that window looked like "connected but no network", and the
+    /// eventual error used to tear the tunnel down.
+    override func wake() {
+        os_log("wake: requesting engine recovery", log: log, type: .info)
+        _ = engine.notifyNetworkChanged()
+    }
+
     override func stopTunnel(
         with reason: NEProviderStopReason,
         completionHandler: @escaping () -> Void
@@ -264,11 +276,24 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
 
     // MARK: - Config
 
-    /// Config lives in the App Group container so the main app (which
-    /// runs WARP registration) and this extension share it. Contents are
-    /// the portable secret JSON from registration (or upstream config.json).
+    /// Config resolution order:
+    /// 1. `startVPNTunnel(options:)` -- the normal app-initiated start.
+    /// 2. The saved VPN profile's `providerConfiguration` -- the main
+    ///    app writes the same config JSON there on every connect.
+    ///    This is what makes system-initiated restarts work: when iOS
+    ///    relaunches this extension itself (jetsam kill, crash,
+    ///    on-demand reconnect, reboot), there are no start options,
+    ///    and the enterprise profile has no App Group, so without the
+    ///    persisted copy the extension died with "App Group container
+    ///    unavailable" and the VPN stayed down.
+    /// 3. App Group container (only if a future profile carries it).
     private func loadConfigJSON(options: [String: NSObject]?) throws -> String {
         if let json = options?["configJSON"] as? String, !json.isEmpty {
+            return json
+        }
+        if let proto = protocolConfiguration as? NETunnelProviderProtocol,
+           let json = proto.providerConfiguration?["configJSON"] as? String,
+           !json.isEmpty {
             return json
         }
         let fileName = (options?["configPath"] as? String) ?? "config.json"

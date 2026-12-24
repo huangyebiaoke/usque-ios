@@ -991,15 +991,38 @@ async fn run_engine(
         >,
     > = None;
     let mut failure: Option<String> = None;
+    // A single send failure must not kill the tunnel: transient errors
+    // (path change mid-send, QUIC session being re-dialed by the
+    // transport's own recovery, an oversized datagram) used to break
+    // this loop, report "error", and the Swift side then cancelled the
+    // whole VPN -- the "sometimes disconnects" seen on device. Drop the
+    // packet, ask the transport to recover, and only give up after a
+    // long run of consecutive failures (or TunnelClosed, which means
+    // the runtime itself is gone). A successful send or receive resets
+    // the counter.
+    const MAX_CONSECUTIVE_SEND_FAILURES: u32 = 200;
+    let recovery_monitor = tunnel.underlay_monitor();
+    let mut consecutive_send_failures: u32 = 0;
     loop {
         tokio::select! {
             biased;
             _ = cancellation.cancelled() => break,
             result = async { pending_send.as_mut().expect("guarded").await }, if pending_send.is_some() => {
                 pending_send = None;
-                if let Err(error) = result {
-                    failure = Some(format!("send: {error}"));
-                    break;
+                match result {
+                    Ok(()) => consecutive_send_failures = 0,
+                    Err(error) => {
+                        consecutive_send_failures += 1;
+                        if matches!(error, usque_transport::TransportError::TunnelClosed)
+                            || consecutive_send_failures >= MAX_CONSECUTIVE_SEND_FAILURES
+                        {
+                            failure = Some(format!("send: {error}"));
+                            break;
+                        }
+                        if consecutive_send_failures == 1 {
+                            recovery_monitor.request_recovery();
+                        }
+                    }
                 }
             }
             packet = inject_rx.recv(), if pending_send.is_none() => {
@@ -1015,6 +1038,7 @@ async fn run_engine(
             received = tun_io.receive_packet() => {
                 match received {
                     Ok(packet) => {
+                        consecutive_send_failures = 0;
                         RX_BYTES.fetch_add(packet.len() as u64, Ordering::Relaxed);
                         RX_PACKETS.fetch_add(1, Ordering::Relaxed);
                         // After a stop the Swift context may already be

@@ -154,6 +154,17 @@ final class VPNManager: ObservableObject {
             let storedConfigJSON = try WarpRegistration.loadConfigJSON()
             chainSettings = ChainSettingsStore.load()
             let configJSON = try configJSONWithChain(storedConfigJSON)
+            // Persist the same config into the VPN profile and enable
+            // on-demand reconnect before starting. Start options only
+            // exist for app-initiated starts: if iOS relaunches the
+            // extension itself (jetsam kill under the ~50 MB limit,
+            // crash, reboot), the extension reads the config back
+            // from providerConfiguration, and the on-demand rule is
+            // what brings the tunnel back at all instead of staying
+            // disconnected until the user reopens the app. Manual
+            // disconnect turns on-demand off again (see disconnect()).
+            try await persistConfigAndEnableOnDemand(
+                manager, configJSON: configJSON)
             try manager.connection.startVPNTunnel(options: [
                 "configJSON": configJSON as NSString,
             ])
@@ -163,7 +174,47 @@ final class VPNManager: ObservableObject {
     }
 
     func disconnect() {
-        manager?.connection.stopVPNTunnel()
+        guard let manager else { return }
+        // Turn on-demand off first, otherwise the always-connect rule
+        // would immediately restart the tunnel the user just stopped.
+        // Save is async; stop after it lands (falling back to stopping
+        // anyway if the save fails).
+        Task {
+            if manager.isOnDemandEnabled {
+                manager.isOnDemandEnabled = false
+                try? await manager.saveToPreferences()
+                try? await manager.loadFromPreferences()
+                observeStatus()
+            }
+            manager.connection.stopVPNTunnel()
+        }
+    }
+
+    /// Write the connect-time config into the profile's
+    /// providerConfiguration and arm the always-connect on-demand
+    /// rule, then save + reload so the extension and the system see
+    /// both. Called while the tunnel is down, before startVPNTunnel.
+    private func persistConfigAndEnableOnDemand(
+        _ manager: NETunnelProviderManager, configJSON: String
+    ) async throws {
+        let proto = (manager.protocolConfiguration as? NETunnelProviderProtocol)
+            ?? NETunnelProviderProtocol()
+        proto.providerBundleIdentifier = Self.providerBundleIdentifier
+        if proto.serverAddress?.isEmpty ?? true {
+            proto.serverAddress = "WARP"
+        }
+        var configuration = proto.providerConfiguration ?? [:]
+        configuration["providerBundleIdentifier"] = Self.providerBundleIdentifier
+        configuration["configJSON"] = configJSON
+        proto.providerConfiguration = configuration
+        manager.protocolConfiguration = proto
+        manager.onDemandRules = [NEOnDemandRuleConnect()]
+        manager.isOnDemandEnabled = true
+        manager.isEnabled = true
+        try await manager.saveToPreferences()
+        try await manager.loadFromPreferences()
+        status = manager.connection.status
+        observeStatus()
     }
 
     /// Disconnect (waiting for the tunnel to actually go down) and then
@@ -350,10 +401,6 @@ final class VPNManager: ObservableObject {
     /// extension holds the envelope it was started with, so a change
     /// only takes effect on the next connect anyway.
     func saveChainSettings(_ settings: ChainSettings) {
-        guard !isConnectedOrConnecting else {
-            lastError = "连接中不能修改链式代理，请先断开"
-            return
-        }
         let normalized = settings.normalized
         if normalized.enabled, !normalized.isValid {
             lastError = "链式代理已启用，但主机为空或端口不在 1–65535"

@@ -480,9 +480,6 @@ private struct AccountView: View {
             // an explicit Done button, since the keyboard covers the
             // tab bar while typing.
             .scrollDismissesKeyboard(.interactively)
-            .simultaneousGesture(
-                TapGesture().onEnded { focusedField = nil }
-            )
             .toolbar {
                 ToolbarItemGroup(placement: .keyboard) {
                     Spacer()
@@ -885,10 +882,10 @@ private struct AccountView: View {
                                         in: RoundedRectangle(cornerRadius: UsqueTheme.controlRadius))
                         }
                     }
-                    // The running extension holds the envelope it was
-                    // started with; editing mid-connection would only
-                    // confuse, so the whole form locks while connected.
-                    .disabled(vpn.isConnectedOrConnecting)
+                    // Editing while connected is allowed: the running
+                    // extension keeps the envelope it started with and
+                    // saved changes apply on the next connect. Locking
+                    // the form made the type picker look dead.
                     if let message = chainValidationMessage {
                         Text(message)
                             .font(.caption)
@@ -906,8 +903,7 @@ private struct AccountView: View {
                         }
                         .buttonStyle(.borderedProminent)
                         .tint(UsqueTheme.brand(scheme))
-                        .disabled(vpn.isBusy || vpn.isConnectedOrConnecting
-                                  || !isChainDirty || chainValidationMessage != nil)
+                        .disabled(vpn.isBusy || !isChainDirty || chainValidationMessage != nil)
                         if isChainDirty {
                             Text("有未保存的修改")
                                 .font(.caption)
@@ -918,7 +914,7 @@ private struct AccountView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     if vpn.isConnectedOrConnecting {
-                        Text("连接中不能修改，断开后可编辑。")
+                        Text("当前连接仍用旧设置，保存后断开重连生效。")
                             .font(.caption)
                             .foregroundStyle(UsqueTheme.caution(scheme))
                     }
