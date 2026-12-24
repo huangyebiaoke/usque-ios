@@ -799,7 +799,7 @@ final class VPNManager: ObservableObject {
             "providerBundleIdentifier": Self.providerBundleIdentifier,
         ]
         manager.protocolConfiguration = proto
-        manager.localizedDescription = "usque"
+        manager.localizedDescription = "Usque"
         manager.isEnabled = true
 
         try await manager.saveToPreferences()

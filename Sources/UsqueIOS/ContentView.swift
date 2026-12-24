@@ -78,7 +78,7 @@ private struct HomeView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .principal) {
-                    Text("usque")
+                    Text("Usque")
                         .font(.headline)
                         .foregroundStyle(.primary)
                 }
@@ -465,7 +465,7 @@ private struct AccountView: View {
                                text: info,
                                tint: UsqueTheme.success(scheme))
                     }
-                    Text("usque 是非官方 WARP 客户端，与 Cloudflare 无关。")
+                    Text("Usque 是非官方 WARP 客户端，与 Cloudflare 无关。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, alignment: .center)
