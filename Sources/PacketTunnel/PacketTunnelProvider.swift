@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import Network
 import NetworkExtension
@@ -31,7 +32,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     /// extension also serves the snapshot JSON over 127.0.0.1 and the
     /// main app falls back to it. Loopback traffic is not captured by
     /// the tunnel, and the listener only ever returns counters.
-    private var snapshotListener: NWListener?
+    private var snapshotServerThread: Thread?
+    private var snapshotListenFD: Int32 = -1
+    private var snapshotFileTimer: DispatchSourceTimer?
     static let snapshotPort: UInt16 = 47821
     private var pathSignature: String?
     private var pathMonitorStarted = false
@@ -131,8 +134,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         completionHandler: @escaping () -> Void
     ) {
         os_log("stopTunnel reason=%d", log: log, type: .info, reason.rawValue)
-        snapshotListener?.cancel()
-        snapshotListener = nil
+        stopSnapshotServer()
         isReading = false
         pathMonitor.cancel()
         pathMonitorStarted = false
@@ -146,31 +148,125 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     }
 
 
-    // MARK: - Loopback snapshot server (fallback IPC)
+    // MARK: - Loopback snapshot server (primary IPC)
+    //
+    // Why not NWListener + URLSession (the previous attempt, which
+    // never answered on device): NWListener failure is silent
+    // without a state handler, and plain-HTTP URLSession to
+    // 127.0.0.1 can be blocked by ATS/local-networking policy.
+    // A plain POSIX listening socket bound explicitly to
+    // 127.0.0.1 is deterministic, retries binding if a previous
+    // extension instance still holds the port, and the main app
+    // talks to it with NWConnection pinned to loopback. Reply is
+    // bare snapshot JSON, then close. Only counters are exposed,
+    // and only on loopback.
 
     private func startSnapshotServer() {
-        guard snapshotListener == nil,
-              let port = NWEndpoint.Port(rawValue: Self.snapshotPort),
-              let listener = try? NWListener(using: .tcp, on: port)
-        else { return }
-        listener.newConnectionHandler = { [weak self] connection in
-            guard let self else { connection.cancel(); return }
-            connection.start(queue: .global(qos: .utility))
-            connection.receive(minimumIncompleteLength: 1, maximumLength: 4096) {
-                [weak self] _, _, _, _ in
-                guard let self else { connection.cancel(); return }
-                let body = self.engine.snapshotJSON()
-                    ?? #"{"error":"snapshot unavailable"}"#
-                let response = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
-                    + "Content-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n" + body
-                connection.send(content: Data(response.utf8),
-                                completion: .contentProcessed { _ in
-                                    connection.cancel()
-                                })
-            }
+        guard snapshotServerThread == nil else { return }
+        let thread = Thread { [weak self] in
+            self?.snapshotServerLoop()
         }
-        listener.start(queue: .global(qos: .utility))
-        snapshotListener = listener
+        thread.name = "com.dylan.usqueios.snapshot-server"
+        thread.qualityOfService = .utility
+        snapshotServerThread = thread
+        thread.start()
+        startSnapshotFileWriter()
+    }
+
+    private func stopSnapshotServer() {
+        snapshotFileTimer?.cancel()
+        snapshotFileTimer = nil
+        lock.lock()
+        let fd = snapshotListenFD
+        snapshotListenFD = -1
+        lock.unlock()
+        if fd >= 0 { close(fd) }
+        snapshotServerThread = nil
+    }
+
+    private func snapshotServerLoop() {
+        while true {
+            lock.lock()
+            let stopped = snapshotServerThread == nil
+            lock.unlock()
+            if stopped { return }
+            let fd = socket(AF_INET, SOCK_STREAM, 0)
+            if fd < 0 {
+                Thread.sleep(forTimeInterval: 2)
+                continue
+            }
+            var reuse: Int32 = 1
+            setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse,
+                       socklen_t(MemoryLayout<Int32>.size))
+            var addr = sockaddr_in()
+            addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            addr.sin_family = sa_family_t(AF_INET)
+            addr.sin_port = Self.snapshotPort.bigEndian
+            addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+            let bound = withUnsafePointer(to: &addr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+            guard bound == 0, listen(fd, 4) == 0 else {
+                os_log("snapshot server bind/listen failed errno=%d, retrying",
+                       log: log, type: .error, errno)
+                close(fd)
+                Thread.sleep(forTimeInterval: 2)
+                continue
+            }
+            lock.lock()
+            snapshotListenFD = fd
+            lock.unlock()
+            os_log("snapshot server listening on 127.0.0.1:%d",
+                   log: log, type: .info, Self.snapshotPort)
+            while true {
+                let client = accept(fd, nil, nil)
+                if client < 0 { break }  // closed by stop, or error: rebind
+                var timeout = timeval(tv_sec: 2, tv_usec: 0)
+                setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &timeout,
+                           socklen_t(MemoryLayout<timeval>.size))
+                var request = [UInt8](repeating: 0, count: 1024)
+                _ = recv(client, &request, request.count, 0)
+                let body = engine.snapshotJSON()
+                    ?? #"{"error":"snapshot unavailable"}"#
+                let bytes = Array(body.utf8)
+                bytes.withUnsafeBufferPointer { buffer in
+                    var sent = 0
+                    while sent < buffer.count {
+                        let n = send(client, buffer.baseAddress! + sent,
+                                     buffer.count - sent, 0)
+                        if n <= 0 { break }
+                        sent += n
+                    }
+                }
+                close(client)
+            }
+            lock.lock()
+            if snapshotListenFD == fd { snapshotListenFD = -1 }
+            lock.unlock()
+            close(fd)
+        }
+    }
+
+    /// Opportunistic App Group channel (sing-box/Potatso style):
+    /// if the signing profile carries the group, publish the
+    /// snapshot to a shared file every 2 seconds. No-op when the
+    /// container is unavailable (current enterprise profile).
+    private func startSnapshotFileWriter() {
+        guard snapshotFileTimer == nil,
+              let container = FileManager.default.containerURL(
+                forSecurityApplicationGroupIdentifier: "group.com.dylan.usqueios")
+        else { return }
+        let url = container.appendingPathComponent("snapshot.json")
+        let timer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
+        timer.schedule(deadline: .now() + 1, repeating: 2)
+        timer.setEventHandler { [weak self] in
+            guard let self, let json = self.engine.snapshotJSON() else { return }
+            try? Data(json.utf8).write(to: url, options: .atomic)
+        }
+        timer.resume()
+        snapshotFileTimer = timer
     }
 
     override func handleAppMessage(

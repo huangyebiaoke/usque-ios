@@ -141,7 +141,7 @@ private struct HomeView: View {
         switch vpn.status {
         case .connected:
             if let snapshot = vpn.snapshot {
-                return "已连接 \(formatDuration(snapshot.uptimeSeconds)) · 流量经 Cloudflare WARP 转发"
+                return "已连接 \(formatDuration(max(snapshot.uptimeSeconds, vpn.connectedDurationSeconds))) · 流量经 Cloudflare WARP 转发"
             }
             return "流量经 Cloudflare WARP 转发"
         case .connecting:
@@ -211,7 +211,7 @@ private struct HomeView: View {
                      tint: UsqueTheme.outbound(scheme))
             StatCard(icon: "clock.fill",
                      title: "连接时长",
-                     value: formatDuration(vpn.snapshot?.uptimeSeconds ?? 0),
+                     value: formatDuration(max(vpn.snapshot?.uptimeSeconds ?? 0, vpn.connectedDurationSeconds)),
                      detail: "本次会话",
                      tint: UsqueTheme.brand(scheme))
             StatCard(icon: "waveform.path.ecg",

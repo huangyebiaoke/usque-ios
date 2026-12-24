@@ -1,4 +1,5 @@
 import Foundation
+import Network
 import NetworkExtension
 
 /// Manages the NETunnelProviderManager VPN configuration for Usque and
@@ -35,6 +36,19 @@ final class VPNManager: ObservableObject {
     /// is diagnosable instead of a dead end. Cleared on the next
     /// successful poll.
     @Published private(set) var snapshotError: String?
+    /// When the tunnel entered .connected (persisted so relaunching
+    /// the app mid-session keeps counting). Duration must not depend
+    /// on the extension snapshot channel, which has proven
+    /// unreliable under enterprise re-signing.
+    @Published private(set) var connectedSince: Date?
+    /// 1-second UI tick while connected, drives the duration card
+    /// even when snapshot polls fail.
+    @Published private(set) var tick = Date()
+
+    var connectedDurationSeconds: UInt64 {
+        guard let connectedSince else { return 0 }
+        return UInt64(max(0, tick.timeIntervalSince(connectedSince)))
+    }
     /// Chain-proxy settings as last loaded/saved (chain.json). The
     /// account tab edits a draft and saves through
     /// `saveChainSettings(_:)`; connect() re-reads the file so the
@@ -459,11 +473,34 @@ final class VPNManager: ObservableObject {
 
     // MARK: - Snapshot polling
 
+    private func trackConnectedSince() {
+        let defaults = UserDefaults.standard
+        switch status {
+        case .connected, .reasserting:
+            if connectedSince == nil {
+                if let stored = defaults.object(forKey: "connectedSince") as? Date,
+                   stored <= Date() {
+                    connectedSince = stored
+                } else {
+                    connectedSince = Date()
+                    defaults.set(connectedSince, forKey: "connectedSince")
+                }
+            }
+        case .disconnected, .invalid:
+            connectedSince = nil
+            defaults.removeObject(forKey: "connectedSince")
+        default:
+            break
+        }
+    }
+
     private func updatePolling() {
+        trackConnectedSince()
         if status == .connected || status == .reasserting {
             guard pollingTask == nil else { return }
             pollingTask = Task { [weak self] in
                 while !Task.isCancelled {
+                    self?.tick = Date()
                     await self?.pollSnapshot()
                     try? await Task.sleep(for: .seconds(1))
                 }
@@ -501,21 +538,74 @@ final class VPNManager: ObservableObject {
     }
 
     private func pollSnapshot() async {
-        guard let manager else {
-            await notePollFailure("VPN 配置未加载（manager 为 nil）")
+        tick = Date()
+        // Channel order: loopback TCP first (POSIX server in the
+        // extension + NWConnection here; bypasses ATS/URLSession and
+        // does not depend on app-message routing, which returns nil
+        // on this device under enterprise re-signing), then the
+        // official app-message channel (WireGuard-style), then an
+        // App Group file if the profile happens to carry the group.
+        var failures: [String] = []
+        if let data = await Self.fetchLoopbackSnapshot(reporting: &failures),
+           await applySnapshotData(data) {
             return
+        }
+        if let data = await fetchAppMessageSnapshot(reporting: &failures),
+           await applySnapshotData(data) {
+            return
+        }
+        if let data = Self.readAppGroupSnapshot(),
+           await applySnapshotData(data) {
+            return
+        }
+        await notePollFailure(failures.joined(separator: "；"))
+    }
+
+    /// Decode + publish one snapshot payload. Returns false (and
+    /// records why in snapshotError via the caller-visible failure
+    /// list is not possible here, so it sets snapshotError directly
+    /// only when every channel fails) -- actually: return false so
+    /// the next channel gets a chance.
+    private func applySnapshotData(_ data: Data) async -> Bool {
+        guard !data.isEmpty else { return false }
+        if let errorReply = try? JSONDecoder().decode(SnapshotErrorReply.self, from: data),
+           let message = errorReply.error {
+            snapshotError = "扩展返回错误：\(message)"
+            return false
+        }
+        let decoded: EngineSnapshot
+        do {
+            decoded = try JSONDecoder().decode(EngineSnapshot.self, from: data)
+        } catch {
+            snapshotError = "snapshot JSON 解码失败（\(data.count) 字节）"
+            return false
+        }
+        consecutivePollFailures = 0
+        snapshotUnavailable = false
+        snapshotError = nil
+        let now = Date()
+        if let previous = previousSnapshot {
+            let elapsed = now.timeIntervalSince(previous.at)
+            if elapsed > 0.2 {
+                txRate = Double(decoded.txBytes &- previous.snapshot.txBytes) / elapsed
+                rxRate = Double(decoded.rxBytes &- previous.snapshot.rxBytes) / elapsed
+            }
+        }
+        previousSnapshot = (decoded, now)
+        snapshot = decoded
+        return true
+    }
+
+    private func fetchAppMessageSnapshot(reporting failures: inout [String]) async -> Data? {
+        guard let manager else {
+            failures.append("VPN 配置未加载")
+            return nil
         }
         guard let session = manager.connection as? NETunnelProviderSession else {
-            await notePollFailure(
-                "当前连接不是 NETunnelProviderSession（session 为 nil，实际类型 \(type(of: manager.connection))）")
-            return
+            failures.append("连接不是 NETunnelProviderSession")
+            return nil
         }
         let result: SnapshotPollResult = await withCheckedContinuation { continuation in
-            // Resume exactly once: whichever of the provider reply or
-            // the timeout fires first wins. Without the timeout, one
-            // lost reply (extension busy, mid-recovery, ...) hangs this
-            // continuation and silently kills polling for the session,
-            // freezing the traffic stats.
             let gate = ResumeOnceGate(continuation)
             do {
                 try session.sendProviderMessage(Data("snapshot".utf8)) { response in
@@ -534,75 +624,97 @@ final class VPNManager: ObservableObject {
                 gate.resume(returning: .timeout)
             }
         }
-        let data: Data
         switch result {
-        case .data(let responseData):
-            data = responseData
-        case .sendFailed, .timeout, .emptyReply:
-            // App messages have been observed returning nil on device
-            // even though the extension handler always replies; fall
-            // back to the extension's loopback snapshot server before
-            // declaring stats unavailable.
-            if let fallback = await Self.fetchLoopbackSnapshot() {
-                data = fallback
-            } else {
-                let reason: String
-                switch result {
-                case .sendFailed(let message):
-                    reason = "sendProviderMessage 失败：\(message)，loopback 兜底也无响应"
-                case .timeout:
-                    reason = "扩展 2 秒内未响应（sendProviderMessage 超时），loopback 兜底也无响应"
-                case .emptyReply:
-                    reason = "扩展回复为空（response 为 nil），loopback 兜底也无响应"
-                case .data:
-                    reason = "未知"
-                }
-                await notePollFailure(reason)
-                return
-            }
+        case .data(let data):
+            return data
+        case .emptyReply:
+            failures.append("app message 回复 nil")
+        case .timeout:
+            failures.append("app message 超时")
+        case .sendFailed(let message):
+            failures.append("app message 发送失败：\(message)")
         }
-        guard !data.isEmpty else {
-            await notePollFailure("扩展回复为空数据（0 字节）")
-            return
-        }
-        if let errorReply = try? JSONDecoder().decode(SnapshotErrorReply.self, from: data),
-           let message = errorReply.error {
-            await notePollFailure("扩展返回错误：\(message)")
-            return
-        }
-        let decoded: EngineSnapshot
-        do {
-            decoded = try JSONDecoder().decode(EngineSnapshot.self, from: data)
-        } catch {
-            await notePollFailure(
-                "snapshot JSON 解码失败（\(data.count) 字节）：\(error.localizedDescription)")
-            return
-        }
-        consecutivePollFailures = 0
-        snapshotUnavailable = false
-        snapshotError = nil
-        let now = Date()
-        if let previous = previousSnapshot {
-            let elapsed = now.timeIntervalSince(previous.at)
-            if elapsed > 0.2 {
-                txRate = Double(decoded.txBytes &- previous.snapshot.txBytes) / elapsed
-                rxRate = Double(decoded.rxBytes &- previous.snapshot.rxBytes) / elapsed
-            }
-        }
-        previousSnapshot = (decoded, now)
-        snapshot = decoded
+        return nil
     }
 
-    /// Fallback snapshot channel: GET the extension's loopback server.
-    private static func fetchLoopbackSnapshot() async -> Data? {
-        guard let url = URL(string: "http://127.0.0.1:47821/snapshot") else { return nil }
-        var request = URLRequest(url: url)
-        request.timeoutInterval = 2
-        request.cachePolicy = .reloadIgnoringLocalCacheData
-        guard let (data, response) = try? await URLSession.shared.data(for: request),
-              (response as? HTTPURLResponse)?.statusCode == 200, !data.isEmpty
+    /// App Group snapshot file written by the extension every 2s.
+    /// Only works if the signing profile actually carries the group
+    /// (the current enterprise profile does not); kept as a free
+    /// extra channel for properly-signed builds, like sing-box /
+    /// Potatso rely on.
+    private static func readAppGroupSnapshot() -> Data? {
+        guard let container = FileManager.default.containerURL(
+            forSecurityApplicationGroupIdentifier: "group.com.dylan.usqueios")
+        else { return nil }
+        let url = container.appendingPathComponent("snapshot.json")
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let modified = attrs[.modificationDate] as? Date,
+              Date().timeIntervalSince(modified) < 6,
+              let data = try? Data(contentsOf: url), !data.isEmpty
         else { return nil }
         return data
+    }
+
+    /// Loopback snapshot channel: raw TCP to the extension's POSIX
+    /// socket server on 127.0.0.1:47821 via NWConnection pinned to
+    /// the loopback interface. Deliberately not URLSession: plain
+    /// HTTP to 127.0.0.1 can be blocked by ATS / local-networking
+    /// policy (no NSAllowsLocalNetworking in the generated
+    /// Info.plist) and URLSession may route through proxy/VPN
+    /// settings; NWConnection with requiredInterfaceType=.loopback
+    /// cannot enter the tunnel. The server replies with bare JSON
+    /// and closes; we read to EOF.
+    private static func fetchLoopbackSnapshot(reporting failures: inout [String]) async -> Data? {
+        let result: (Data?, String?) = await withCheckedContinuation { continuation in
+            let gate = ResumeOnceGate(continuation)
+            let parameters = NWParameters.tcp
+            parameters.requiredInterfaceType = .loopback
+            parameters.allowLocalEndpointReuse = true
+            let connection = NWConnection(
+                host: "127.0.0.1", port: 47821, using: parameters)
+            let queue = DispatchQueue(label: "com.dylan.usqueios.snapshot-client")
+            let bufferBox = SnapshotBufferBox()
+            let finish: @Sendable (Data?, String?) -> Void = { data, error in
+                connection.cancel()
+                gate.resume(returning: (data, error))
+            }
+            connection.stateUpdateHandler = { state in
+                switch state {
+                case .ready:
+                    connection.send(content: Data("snapshot\n".utf8),
+                                    completion: .contentProcessed { _ in })
+                    func receive() {
+                        connection.receive(minimumIncompleteLength: 1,
+                                           maximumLength: 65536) { data, _, isComplete, error in
+                            if let data { bufferBox.append(data) }
+                            if let error {
+                                finish(bufferBox.data,
+                                       "loopback 读取失败：\(error.localizedDescription)")
+                            } else if isComplete {
+                                finish(bufferBox.data,
+                                       bufferBox.data == nil ? "loopback 空回复" : nil)
+                            } else {
+                                receive()
+                            }
+                        }
+                    }
+                    receive()
+                case .failed(let error):
+                    finish(nil, "loopback 连接失败：\(error.localizedDescription)")
+                case .waiting(let error):
+                    finish(nil, "loopback 等待：\(error.localizedDescription)")
+                default:
+                    break
+                }
+            }
+            connection.start(queue: queue)
+            queue.asyncAfter(deadline: .now() + 1.5) {
+                finish(bufferBox.data,
+                       bufferBox.data == nil ? "loopback 超时" : nil)
+            }
+        }
+        if let error = result.1 { failures.append(error) }
+        return result.0
     }
 
     private func notePollFailure(_ reason: String) async {
@@ -837,5 +949,20 @@ private final class ResumeOnceGate<Value: Sendable>: @unchecked Sendable {
         continuation = nil
         lock.unlock()
         pending?.resume(returning: value)
+    }
+}
+
+
+/// Thread-safe byte accumulator for the loopback snapshot client
+/// (NWConnection callbacks + timeout race on different queues).
+private final class SnapshotBufferBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage = Data()
+    func append(_ data: Data) {
+        lock.lock(); storage.append(data); lock.unlock()
+    }
+    var data: Data? {
+        lock.lock(); defer { lock.unlock() }
+        return storage.isEmpty ? nil : storage
     }
 }
