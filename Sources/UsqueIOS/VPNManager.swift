@@ -131,7 +131,7 @@ final class VPNManager: ObservableObject {
         managers.first {
             ($0.protocolConfiguration as? NETunnelProviderProtocol)?
                 .providerBundleIdentifier == providerBundleIdentifier
-        } ?? managers.first { $0.localizedDescription == "Usque" }
+        } ?? managers.first { $0.localizedDescription == "usque" || $0.localizedDescription == "Usque" }
     }
 
     // MARK: - Connect / disconnect / reconnect
@@ -799,7 +799,7 @@ final class VPNManager: ObservableObject {
             "providerBundleIdentifier": Self.providerBundleIdentifier,
         ]
         manager.protocolConfiguration = proto
-        manager.localizedDescription = "Usque"
+        manager.localizedDescription = "usque"
         manager.isEnabled = true
 
         try await manager.saveToPreferences()
