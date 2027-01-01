@@ -31,6 +31,11 @@ int32_t usque_ios_start(const char *config_json,
 /// Device -> engine IP packet. Non-blocking; drops when the queue is full.
 int32_t usque_ios_inject_packet(const uint8_t *packet, size_t len);
 
+/// Sets the file the Rust panic hook appends to before aborting
+/// (panic=abort). Call once from the extension with a path in its
+/// own container so the next instance can report the panic.
+void usque_ios_set_diag_path(const char *path);
+
 /// Blocks until the engine thread exits. Safe when not running.
 void usque_ios_stop(void);
 

@@ -1,4 +1,5 @@
 import NetworkExtension
+import UIKit
 import SafariServices
 import SwiftUI
 import UniformTypeIdentifiers
@@ -455,6 +456,7 @@ private struct AccountView: View {
                     zeroTrustCard
                     chainProxyCard
                     importExportCard
+                    diagnosticsCard
                     if let error = vpn.lastError {
                         Banner(icon: "exclamationmark.triangle.fill",
                                text: error,
@@ -972,6 +974,66 @@ private struct AccountView: View {
                     Text("与上游 usque 的 config.json 互通。Zero Trust 的普通文件若没带团队信息，先在上面填好团队名再导入。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+
+    /// Diagnostics export for the drop-and-reconnect investigation:
+    /// extension event ring, memory waterline, reconnect count and
+    /// last error. Copy and send it back after a drop.
+    private var diagnosticsCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            SectionHeading(icon: "stethoscope", title: "诊断日志")
+            Card {
+                VStack(alignment: .leading, spacing: 12) {
+                    if let phys = vpn.lastExtensionPhysMB {
+                        Text("扩展物理足迹(最后读数): \(phys) MB / ~50 MB 上限")
+                            .font(.caption)
+                            .foregroundStyle(phys >= 40 ? .red : .secondary)
+                    } else if let memory = vpn.lastExtensionMemoryMB {
+                        Text("扩展内存(最后读数): \(memory) MB / ~50 MB 上限")
+                            .font(.caption)
+                            .foregroundStyle(memory >= 40 ? .red : .secondary)
+                    }
+                    HStack(spacing: 12) {
+                        Button {
+                            Task { await vpn.fetchDiagnostics() }
+                        } label: {
+                            Label("获取诊断日志", systemImage: "doc.text.magnifyingglass")
+                                .font(.subheadline.weight(.semibold))
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 4)
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(UsqueTheme.brand(scheme))
+                        Button {
+                            if let text = vpn.diagnosticsText {
+                                UIPasteboard.general.string = text
+                            }
+                        } label: {
+                            Label("复制", systemImage: "doc.on.doc")
+                                .font(.subheadline.weight(.semibold))
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 4)
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(UsqueTheme.brand(scheme))
+                        .disabled(vpn.diagnosticsText == nil)
+                    }
+                    if let text = vpn.diagnosticsText {
+                        ScrollView {
+                            Text(text)
+                                .font(.caption2.monospaced())
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .textSelection(.enabled)
+                        }
+                        .frame(maxHeight: 220)
+                    } else {
+                        Text("断流重连后点「获取诊断日志」再复制发回, 能看到上次会话是否干净停止、死前物理足迹、是否 panic。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                 }
             }
         }

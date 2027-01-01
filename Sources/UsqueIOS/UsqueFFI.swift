@@ -47,6 +47,22 @@ struct EngineSnapshot: Decodable, Equatable {
     var rxPackets: UInt64
     var droppedPackets: UInt64
     var networkChanges: UInt64
+    /// Optional: older extension builds do not send these.
+    var reconnectCount: UInt64?
+    var lastError: String?
+    /// Extension process resident memory (MB); jetsam budget ~50 MB.
+    var extMemoryMB: Int?
+    /// Physical footprint (MB): the figure jetsam actually limits.
+    /// Resident size under-reads it, so this is the waterline that
+    /// matters for a jetsam-kill diagnosis.
+    var extPhysMB: Int?
+    /// Extension pid / process uptime / session id: a change while
+    /// the VPN stays "connected" proves the extension process (or
+    /// at least the tunnel session) restarted underneath.
+    var extPid: Int?
+    var extProcessUptimeSeconds: Int?
+    var extSessionId: String?
+    var lastPanic: String?
 
     enum CodingKeys: String, CodingKey {
         case running, phase
@@ -57,6 +73,14 @@ struct EngineSnapshot: Decodable, Equatable {
         case rxPackets = "rx_packets"
         case droppedPackets = "dropped_packets"
         case networkChanges = "network_changes"
+        case reconnectCount = "reconnect_count"
+        case lastError = "last_error"
+        case extMemoryMB = "ext_memory_mb"
+        case extPhysMB = "ext_phys_mb"
+        case extPid = "ext_pid"
+        case extProcessUptimeSeconds = "ext_process_uptime_seconds"
+        case extSessionId = "ext_session_id"
+        case lastPanic = "last_panic"
     }
 }
 

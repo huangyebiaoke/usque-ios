@@ -38,12 +38,273 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     static let snapshotPort: UInt16 = 47821
     private var pathSignature: String?
     private var pathMonitorStarted = false
+    /// Diagnostic event ring (last 200 events), persisted to this
+    /// extension's own sandbox container on every event plus a 5 s
+    /// heartbeat. No App Group is needed: the container survives the
+    /// process, so after a jetsam kill / crash / abort the next
+    /// extension instance reads the previous session back (start and
+    /// last-heartbeat wall times, pid, memory waterline, last events,
+    /// whether stopTunnel ever ran cleanly) and includes it in the
+    /// diagnostics export. The previous in-memory-only ring lost
+    /// exactly the evidence needed when the process died.
+    private var diagEvents: [String] = []
+    private let diagStartedAt = Date()
+    private let sessionID = UUID().uuidString
+    /// Process identity, captured once per process: comparing pid /
+    /// process start across sessions distinguishes "process died and
+    /// was relaunched" from "same process, tunnel restarted".
+    private static let processStartedAt = Date()
+    private static let processID = ProcessInfo.processInfo.processIdentifier
+    private var previousSession: [String: Any]?
+    private var previousPanicLog: String?
+    private var cleanStopReason: String?
+    private var peakPhysMB = 0
+    private var heartbeatTimer: DispatchSourceTimer?
+    private var snapshotBindFailures = 0
+    /// Memory-pressure self-rescue state (see heartbeat).
+    private var pressureReliefDone = false
+    private var highPhysHeartbeats = 0
+
+    private func diag(_ event: String) {
+        // diag is reachable from Rust tokio threads (onDiag/onStatus)
+        // and the snapshot thread, neither of which has an
+        // autorelease pool; the JSON object graph built by
+        // persistDiagSession would leak per event. Pool here covers
+        // every caller (nesting inside an existing pool is fine).
+        autoreleasepool { diagPooled(event) }
+    }
+
+    private func diagPooled(_ event: String) {
+        let t = Int(Date().timeIntervalSince(diagStartedAt))
+        let phys = Self.physFootprintMB()
+        lock.lock()
+        peakPhysMB = max(peakPhysMB, phys, Self.physPeakFootprintMB())
+        diagEvents.append(
+            "[+\(t)s mem=\(Self.memoryFootprintMB())MB phys=\(phys)MB] \(event)")
+        if diagEvents.count > 200 { diagEvents.removeFirst(diagEvents.count - 200) }
+        let events = diagEvents
+        lock.unlock()
+        persistDiagSession(events: events)
+        os_log("%{public}@", log: log, type: .info, event)
+    }
+
+    // MARK: - Diagnostic session persistence (extension container)
+
+    private static func diagDirectory() -> URL? {
+        guard let base = FileManager.default.urls(
+            for: .applicationSupportDirectory, in: .userDomainMask).first
+        else { return nil }
+        let dir = base.appendingPathComponent("usque-diag", isDirectory: true)
+        try? FileManager.default.createDirectory(
+            at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    /// Rotate the previous session record aside, pick up any Rust
+    /// panic log left by the previous process, and start a fresh
+    /// session record. Called at the top of startTunnel.
+    private func beginDiagSession() {
+        guard let dir = Self.diagDirectory() else { return }
+        let currentURL = dir.appendingPathComponent("session-current.json")
+        let previousURL = dir.appendingPathComponent("session-previous.json")
+        if let data = try? Data(contentsOf: currentURL),
+           let object = (try? JSONSerialization.jsonObject(with: data))
+               as? [String: Any] {
+            previousSession = object
+            try? data.write(to: previousURL, options: .atomic)
+        }
+        let panicURL = dir.appendingPathComponent("panic.log")
+        if let text = try? String(contentsOf: panicURL, encoding: .utf8),
+           !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            previousPanicLog = String(text.suffix(4000))
+        }
+        // Fresh panic log for this session; the Rust panic hook
+        // appends to it (panic=abort: the hook is the last code that
+        // runs before the process dies).
+        try? Data().write(to: panicURL, options: .atomic)
+        engine.setDiagPath(panicURL.path)
+        persistDiagSession(events: [])
+        startHeartbeat()
+    }
+
+    private func persistDiagSession(events: [String]) {
+        guard let dir = Self.diagDirectory() else { return }
+        lock.lock()
+        let peak = peakPhysMB
+        let cleanStop = cleanStopReason
+        lock.unlock()
+        var object: [String: Any] = [
+            "session_id": sessionID,
+            "pid": Int(Self.processID),
+            "process_started_at": Self.processStartedAt.timeIntervalSince1970,
+            "session_started_at": diagStartedAt.timeIntervalSince1970,
+            "last_heartbeat_at": Date().timeIntervalSince1970,
+            "clean_stop": cleanStop != nil,
+            "events": events,
+            "last_resident_mb": Self.memoryFootprintMB(),
+            "last_phys_mb": Self.physFootprintMB(),
+            "peak_phys_mb": peak,
+        ]
+        if let cleanStop { object["stop_reason"] = cleanStop }
+        if let snapshot = engine.snapshotJSON(),
+           let data = snapshot.data(using: .utf8),
+           let parsed = (try? JSONSerialization.jsonObject(with: data))
+               as? [String: Any] {
+            object["last_snapshot"] = parsed
+        }
+        guard let data = try? JSONSerialization.data(
+            withJSONObject: object, options: [.sortedKeys])
+        else { return }
+        try? data.write(
+            to: dir.appendingPathComponent("session-current.json"),
+            options: .atomic)
+    }
+
+    /// 5 s heartbeat: refreshes last_heartbeat_at + memory waterline
+    /// in the persisted session record, so a sudden death still
+    /// bounds the previous session's lifetime and final footprint.
+    private func startHeartbeat() {
+        guard heartbeatTimer == nil else { return }
+        let timer = DispatchSource.makeTimerSource(
+            queue: DispatchQueue.global(qos: .utility))
+        timer.schedule(deadline: .now() + 5, repeating: 5)
+        timer.setEventHandler { [weak self] in
+            guard let self else { return }
+            let phys = Self.physFootprintMB()
+            self.lock.lock()
+            self.peakPhysMB = max(
+                self.peakPhysMB, phys, Self.physPeakFootprintMB())
+            let events = self.diagEvents
+            self.lock.unlock()
+            self.persistDiagSession(events: events)
+            self.memoryPressureCheck(physMB: phys)
+        }
+        timer.resume()
+        heartbeatTimer = timer
+    }
+
+    private func stopHeartbeat() {
+        heartbeatTimer?.cancel()
+        heartbeatTimer = nil
+    }
+
+    /// Jetsam self-rescue. The packet-tunnel phys_footprint budget is
+    /// ~50 MB; on 2026-12-31 the extension was killed at 49 MB after
+    /// 418 s (downlink packets leaked via missing autorelease pools
+    /// on Rust threads -- fixed in the bridge/provider). This is the
+    /// safety net if anything still grows:
+    ///   >= 36 MB: ask malloc to return free pages to the OS, once
+    ///             per crossing, and record it.
+    ///   >= 42 MB for two consecutive heartbeats (10 s): controlled
+    ///             tunnel restart via cancelTunnelWithError --
+    ///             on-demand relaunches a fresh process. Same brief
+    ///             icon gap as a jetsam kill, but earlier, recorded
+    ///             as a clean stop with reason, and before traffic
+    ///             blackholes at the limit.
+    private func memoryPressureCheck(physMB: Int) {
+        guard physMB > 0 else { return }
+        if physMB < 34 {
+            pressureReliefDone = false
+            highPhysHeartbeats = 0
+            return
+        }
+        if physMB >= 36 && !pressureReliefDone {
+            pressureReliefDone = true
+            let relieved = Self.mallocPressureRelief()
+            diag("memory pressure: phys=\(physMB)MB, malloc relief=\(relieved) bytes")
+        }
+        if physMB >= 42 {
+            highPhysHeartbeats += 1
+            if highPhysHeartbeats >= 2 {
+                diag("memory pressure: phys=\(physMB)MB sustained, "
+                    + "controlled restart before jetsam")
+                lock.lock()
+                cleanStopReason = "memory-pressure-restart phys=\(physMB)MB"
+                let events = diagEvents
+                lock.unlock()
+                persistDiagSession(events: events)
+                cancelTunnelWithError(NSError(
+                    domain: "com.dylan.usqueios.PacketTunnel", code: 5,
+                    userInfo: [NSLocalizedDescriptionKey:
+                        "memory pressure restart (phys \(physMB) MB)"]))
+            }
+        } else {
+            highPhysHeartbeats = 0
+        }
+    }
+
+    /// malloc_zone_pressure_relief(nil, 0): return free malloc pages
+    /// to the OS. Resolved via dlsym so a missing symbol degrades to
+    /// a no-op instead of a link failure.
+    private static func mallocPressureRelief() -> Int {
+        typealias ReliefFn = @convention(c) (UnsafeMutableRawPointer?, Int) -> Int
+        guard let handle = dlopen(nil, RTLD_NOW),
+              let sym = dlsym(handle, "malloc_zone_pressure_relief")
+        else { return 0 }
+        let fn = unsafeBitCast(sym, to: ReliefFn.self)
+        return fn(nil, 0)
+    }
+
+    /// Resident memory of this extension process in MB (jetsam budget
+    /// for packet-tunnel providers is ~50 MB).
+    static func memoryFootprintMB() -> Int {
+        var info = mach_task_basic_info()
+        var count = mach_msg_type_number_t(
+            MemoryLayout<mach_task_basic_info>.size / MemoryLayout<natural_t>.size)
+        let result = withUnsafeMutablePointer(to: &info) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                task_info(mach_task_self_, task_flavor_t(MACH_TASK_BASIC_INFO), $0, &count)
+            }
+        }
+        guard result == KERN_SUCCESS else { return -1 }
+        return Int(info.resident_size / (1024 * 1024))
+    }
+
+    /// Physical footprint (MB) -- the figure jetsam actually limits
+    /// (~50 MB for packet-tunnel providers). Resident size alone
+    /// under-reads it (compressed pages, IOKit/graphics mappings and
+    /// thread stacks count toward phys_footprint), so a "20 MB"
+    /// resident reading never ruled out a jetsam kill.
+    static func physFootprintMB() -> Int {
+        var info = task_vm_info_data_t()
+        var count = mach_msg_type_number_t(
+            MemoryLayout<task_vm_info_data_t>.size
+                / MemoryLayout<natural_t>.size)
+        let result = withUnsafeMutablePointer(to: &info) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
+            }
+        }
+        guard result == KERN_SUCCESS else { return -1 }
+        return Int(info.phys_footprint / (1024 * 1024))
+    }
+
+    /// Kernel-tracked peak physical footprint (MB) for this process:
+    /// catches transient spikes between heartbeat samples.
+    static func physPeakFootprintMB() -> Int {
+        var info = task_vm_info_data_t()
+        var count = mach_msg_type_number_t(
+            MemoryLayout<task_vm_info_data_t>.size
+                / MemoryLayout<natural_t>.size)
+        let result = withUnsafeMutablePointer(to: &info) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
+            }
+        }
+        guard result == KERN_SUCCESS, info.ledger_phys_footprint_peak > 0
+        else { return -1 }
+        return Int(info.ledger_phys_footprint_peak / (1024 * 1024))
+    }
 
     override func startTunnel(
         options: [String: NSObject]?,
         completionHandler: @escaping (Error?) -> Void
     ) {
-        os_log("startTunnel", log: log, type: .info)
+        beginDiagSession()
+        diag("startTunnel options=\(options == nil ? "none(system restart)" : "app")"
+            + " pid=\(Self.processID) session=\(sessionID.prefix(8))"
+            + " prev=\(previousSession == nil ? "none" : "recorded")"
+            + " prevPanic=\(previousPanicLog == nil ? "no" : "YES")")
         startSnapshotServer()
 
         engine.onPacketFromEngine = { [weak self] packet in
@@ -59,9 +320,20 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
             self.lock.unlock()
             self.writeToDevice(packet)
         }
+        engine.onDiag = { [weak self] message in
+            self?.diag("engine: \(message)")
+        }
         engine.onStatus = { [weak self] phase, parameters in
             guard let self else { return }
-            os_log("engine phase=%{public}@", log: self.log, type: .info, phase)
+            self.diag("engine phase=\(phase)")
+            // Surface in-place recovery to the system: while the
+            // transport re-dials, the VPN is reasserting (icon stays,
+            // traffic pauses) instead of looking connected-but-dead.
+            if phase == "reconnecting" {
+                self.reasserting = true
+            } else if phase == "connected" {
+                self.reasserting = false
+            }
             if let parameters {
                 self.lock.lock()
                 self.networkParameters = parameters
@@ -74,6 +346,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                 let wasApplied = self.settingsApplied
                 self.lock.unlock()
                 if wasApplied {
+                    self.diag("cancelling tunnel: engine \(phase)")
                     self.cancelTunnelWithError(NSError(
                         domain: "com.dylan.usqueios.PacketTunnel", code: 3,
                         userInfo: [NSLocalizedDescriptionKey: "engine \(phase)"]))
@@ -111,6 +384,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
             self.earlyPackets = []
             self.lock.unlock()
             for packet in early { self.writeToDevice(packet) }
+            self.diag("network settings applied, packet loop starting")
             self.startPacketReadLoop()
             self.startPathMonitor()
             completionHandler(nil)
@@ -125,7 +399,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     /// that window looked like "connected but no network", and the
     /// eventual error used to tear the tunnel down.
     override func wake() {
-        os_log("wake: requesting engine recovery", log: log, type: .info)
+        diag("wake: requesting engine recovery")
         _ = engine.notifyNetworkChanged()
     }
 
@@ -133,7 +407,13 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         with reason: NEProviderStopReason,
         completionHandler: @escaping () -> Void
     ) {
-        os_log("stopTunnel reason=%d", log: log, type: .info, reason.rawValue)
+        diag("stopTunnel reason=\(reason.rawValue)")
+        lock.lock()
+        cleanStopReason = "\(reason.rawValue)"
+        let eventsAtStop = diagEvents
+        lock.unlock()
+        persistDiagSession(events: eventsAtStop)
+        stopHeartbeat()
         stopSnapshotServer()
         isReading = false
         pathMonitor.cancel()
@@ -180,8 +460,16 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         let fd = snapshotListenFD
         snapshotListenFD = -1
         lock.unlock()
-        if fd >= 0 { close(fd) }
+        if fd >= 0 {
+            // shutdown() wakes a blocked accept(); close() alone does
+            // not reliably do so on Darwin, which leaked the thread
+            // (and the port) across restarts in the same process.
+            shutdown(fd, SHUT_RDWR)
+            close(fd)
+        }
+        lock.lock()
         snapshotServerThread = nil
+        lock.unlock()
     }
 
     private func snapshotServerLoop() {
@@ -211,10 +499,15 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
             guard bound == 0, listen(fd, 4) == 0 else {
                 os_log("snapshot server bind/listen failed errno=%d, retrying",
                        log: log, type: .error, errno)
+                snapshotBindFailures += 1
+                if snapshotBindFailures == 1 {
+                    diag("snapshot server bind/listen failed errno=\(errno)")
+                }
                 close(fd)
                 Thread.sleep(forTimeInterval: 2)
                 continue
             }
+            snapshotBindFailures = 0
             lock.lock()
             snapshotListenFD = fd
             lock.unlock()
@@ -222,14 +515,26 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                    log: log, type: .info, Self.snapshotPort)
             while true {
                 let client = accept(fd, nil, nil)
-                if client < 0 { break }  // closed by stop, or error: rebind
+                if client < 0 {
+                    // Closed by stop, or error: rebind. Back off so a
+                    // persistent accept failure (e.g. fd exhaustion)
+                    // cannot spin a CPU in a bind/accept loop -- a
+                    // CPU-spinning extension is a system-kill risk.
+                    Thread.sleep(forTimeInterval: 0.25)
+                    break
+                }
+                autoreleasepool {
                 var timeout = timeval(tv_sec: 2, tv_usec: 0)
                 setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &timeout,
                            socklen_t(MemoryLayout<timeval>.size))
                 var request = [UInt8](repeating: 0, count: 1024)
-                _ = recv(client, &request, request.count, 0)
-                let body = engine.snapshotJSON()
-                    ?? #"{"error":"snapshot unavailable"}"#
+                let received = recv(client, &request, request.count, 0)
+                let requestText = received > 0
+                    ? String(bytes: request[..<received], encoding: .utf8) ?? ""
+                    : ""
+                let body = requestText.contains("diagnostics")
+                    ? diagnosticsJSON()
+                    : snapshotJSONWithMemory()
                 let bytes = Array(body.utf8)
                 bytes.withUnsafeBufferPointer { buffer in
                     var sent = 0
@@ -241,6 +546,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                     }
                 }
                 close(client)
+                }  // autoreleasepool: this thread has no runloop pool;
+                   // the 1 Hz snapshot JSON object graph leaked per poll
             }
             lock.lock()
             if snapshotListenFD == fd { snapshotListenFD = -1 }
@@ -283,8 +590,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                log: log, type: .info, messageData.count,
                String((message ?? "<non-utf8>").prefix(64)))
         let responseData: Data
-        if message == "snapshot" {
-            if let json = engine.snapshotJSON(), !json.isEmpty {
+        if message == "diagnostics" {
+            responseData = Data(diagnosticsJSON().utf8)
+        } else if message == "snapshot" {
+            let json = snapshotJSONWithMemory()
+            if !json.isEmpty {
                 responseData = Data(json.utf8)
             } else {
                 responseData = Self.errorResponseData(
@@ -297,6 +607,66 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         os_log("handleAppMessage replying %d bytes",
                log: log, type: .info, responseData.count)
         completionHandler?(responseData)
+    }
+
+    /// Engine snapshot JSON plus this process's memory footprint, so
+    /// the main app's 1 s poll doubles as a jetsam waterline record.
+    private func snapshotJSONWithMemory() -> String {
+        guard let json = engine.snapshotJSON(), !json.isEmpty,
+              let data = json.data(using: .utf8),
+              var object = (try? JSONSerialization.jsonObject(with: data))
+                as? [String: Any]
+        else { return engine.snapshotJSON() ?? "" }
+        object["ext_memory_mb"] = Self.memoryFootprintMB()
+        object["ext_phys_mb"] = Self.physFootprintMB()
+        object["ext_pid"] = Int(Self.processID)
+        object["ext_process_uptime_seconds"] =
+            Int(Date().timeIntervalSince(Self.processStartedAt))
+        object["ext_session_id"] = sessionID
+        guard let merged = try? JSONSerialization.data(withJSONObject: object)
+        else { return json }
+        return String(data: merged, encoding: .utf8) ?? json
+    }
+
+    /// Full diagnostic bundle for export from the main app: snapshot,
+    /// memory footprint, process uptime and the event ring.
+    private func diagnosticsJSON() -> String {
+        lock.lock()
+        let events = diagEvents
+        lock.unlock()
+        let snapshot = engine.snapshotJSON()
+            .flatMap { $0.data(using: .utf8) }
+            .flatMap { try? JSONSerialization.jsonObject(with: $0) }
+        lock.lock()
+        let peak = peakPhysMB
+        lock.unlock()
+        var object: [String: Any] = [
+            "ext_memory_mb": Self.memoryFootprintMB(),
+            "ext_phys_mb": Self.physFootprintMB(),
+            "ext_peak_phys_mb": peak,
+            "ext_pid": Int(Self.processID),
+            "ext_process_uptime_seconds":
+                Int(Date().timeIntervalSince(Self.processStartedAt)),
+            "ext_session_id": sessionID,
+            "ext_uptime_seconds": Int(Date().timeIntervalSince(diagStartedAt)),
+            "snapshot": snapshot ?? NSNull(),
+            "events": events,
+        ]
+        // Previous session record from the extension container: if
+        // clean_stop is false, that session ended without stopTunnel
+        // (process killed/crashed/aborted, or tunnel torn down by the
+        // system without a clean stop). Compare pid with ext_pid to
+        // tell process death from same-process tunnel restart.
+        if let previousSession {
+            object["previous_session"] = previousSession
+        }
+        if let previousPanicLog {
+            object["previous_panic_log"] = previousPanicLog
+        }
+        guard let data = try? JSONSerialization.data(
+            withJSONObject: object, options: [.prettyPrinted, .sortedKeys])
+        else { return #"{"error":"diagnostics encode failed"}"# }
+        return String(data: data, encoding: .utf8) ?? "{}"
     }
 
     /// `{"error": "..."}` reply body for handleAppMessage.
@@ -323,6 +693,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                 path.availableInterfaces.map { "\($0.type)" }.sorted().joined(separator: ","),
                 path.isExpensive ? "expensive" : "",
                 path.isConstrained ? "constrained" : "",
+                // Gateway identity catches AP switches and same-interface
+                // IP/NAT changes that interface types alone miss -- those
+                // silently kill the UDP NAT mapping under a live session.
+                path.gateways.map { "\($0)" }.sorted().joined(separator: ","),
             ].joined(separator: "|")
             self.lock.lock()
             let previous = self.pathSignature
@@ -333,8 +707,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                   path.status == .satisfied
             else { return }
             let notified = self.engine.notifyNetworkChanged()
-            os_log("network path changed, engine recovery notified=%{public}@",
-                   log: self.log, type: .info, notified ? "yes" : "no")
+            self.diag("network path changed, recovery notified=\(notified)")
         }
         pathMonitor.start(queue: DispatchQueue(label: "com.dylan.usqueios.path-monitor"))
     }
@@ -411,12 +784,20 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
 
     // MARK: - Packet loops
 
+    private static let protoIPv4 = NSNumber(value: AF_INET)
+    private static let protoIPv6 = NSNumber(value: AF_INET6)
+
     private func writeToDevice(_ packet: Data) {
         // packetFlow.writePackets is thread-safe; protocol number is
         // AF_INET / AF_INET6 derived from the IP version nibble.
+        // Runs on a Rust tokio thread: the autorelease pool that
+        // drains the ObjC-bridged temporaries is in the bridge's
+        // packet callback. NSNumber is cached -- allocating one per
+        // packet was part of the leak surface.
         let version = packet.first.map { $0 >> 4 } ?? 4
-        let proto = NSNumber(value: version == 6 ? AF_INET6 : AF_INET)
-        packetFlow.writePackets([packet], withProtocols: [proto])
+        packetFlow.writePackets(
+            [packet],
+            withProtocols: [version == 6 ? Self.protoIPv6 : Self.protoIPv4])
     }
 
     /// packetFlow -> engine. `readPackets` delivers batches; re-arm after
@@ -429,8 +810,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     private func readNextBatch() {
         packetFlow.readPackets { [weak self] packets, _ in
             guard let self, self.isReading else { return }
-            for packet in packets {
-                self.engine.inject(packet: packet)
+            autoreleasepool {
+                for packet in packets {
+                    self.engine.inject(packet: packet)
+                }
             }
             self.readNextBatch()
         }

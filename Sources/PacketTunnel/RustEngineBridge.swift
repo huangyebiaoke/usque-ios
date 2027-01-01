@@ -24,6 +24,10 @@ final class RustEngineBridge {
     var onPacketFromEngine: ((Data) -> Void)?
     /// Called on engine phase changes (connected / error / disconnected).
     var onStatus: ((String, NetworkParameters?) -> Void)?
+    /// Diagnostic events from the Rust pump (first send/receive
+    /// failure, recovery requests, terminal failure) for the
+    /// provider's persisted event ring.
+    var onDiag: ((String) -> Void)?
 
     private(set) var isRunning = false
     private var retainedSelf: Unmanaged<RustEngineBridge>?
@@ -39,17 +43,30 @@ final class RustEngineBridge {
         retainedSelf = retained
         let context = retained.toOpaque()
 
+        // Both callbacks fire on Rust tokio worker threads, which have
+        // no NSRunLoop and no autorelease pool. Every ObjC-bridged
+        // temporary created downstream (NSData/NSArray/NSNumber in
+        // packetFlow.writePackets, JSON object graphs in diag) is
+        // autoreleased; with no pool in place the runtime leaks it --
+        // and the leaked NSData wrapper retains the packet buffer.
+        // Measured on device: phys_footprint grew ~1.29 KB per
+        // downlink packet (35687 packets -> +46 MB -> jetsam kill at
+        // ~50 MB). The pool must wrap the whole callback body.
         let packetCallback: usque_packet_callback = { context, packet, len in
             guard let context, let packet, len > 0 else { return }
-            let bridge = Unmanaged<RustEngineBridge>.fromOpaque(context)
-                .takeUnretainedValue()
-            bridge.onPacketFromEngine?(Data(bytes: packet, count: len))
+            autoreleasepool {
+                let bridge = Unmanaged<RustEngineBridge>.fromOpaque(context)
+                    .takeUnretainedValue()
+                bridge.onPacketFromEngine?(Data(bytes: packet, count: len))
+            }
         }
         let statusCallback: usque_status_callback = { context, json in
             guard let context, let json else { return }
-            let bridge = Unmanaged<RustEngineBridge>.fromOpaque(context)
-                .takeUnretainedValue()
-            bridge.handleStatus(json: String(cString: json))
+            autoreleasepool {
+                let bridge = Unmanaged<RustEngineBridge>.fromOpaque(context)
+                    .takeUnretainedValue()
+                bridge.handleStatus(json: String(cString: json))
+            }
         }
 
         let code = configJSON.withCString { config in
@@ -65,6 +82,14 @@ final class RustEngineBridge {
             )
         }
         isRunning = true
+    }
+
+    /// Point the Rust panic hook at a file in the extension
+    /// container. With panic=abort the hook runs, appends the panic
+    /// location/payload, and then the process dies -- the file is
+    /// how the next extension instance learns it was a panic.
+    func setDiagPath(_ path: String) {
+        path.withCString { usque_ios_set_diag_path($0) }
     }
 
     /// Inject one outbound IP packet read from `packetFlow`. Non-blocking;
@@ -114,6 +139,10 @@ final class RustEngineBridge {
               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let phase = object["phase"] as? String
         else { return }
+        if phase == "diag" {
+            if let message = object["message"] as? String { onDiag?(message) }
+            return
+        }
         var parameters: NetworkParameters?
         if phase == "connected",
            let ipv4 = object["ipv4"] as? String,

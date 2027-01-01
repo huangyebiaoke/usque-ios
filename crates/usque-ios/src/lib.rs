@@ -74,8 +74,8 @@ use usque_core::{
     zero_trust_login_url,
 };
 use usque_transport::{
-    DataPlaneRuntime, GeoDirectPolicy, ManagedTunnelMonitor, MasqueTlsIdentity, SocketHandle,
-    SocketProtector, VpnGateStart,
+    DataPlaneRuntime, GeoDirectPolicy, ManagedTunnelMonitor, MasqueTlsIdentity, RuntimeHealth,
+    SocketHandle, SocketProtector, VpnGateStart,
 };
 use uuid::Uuid;
 use zeroize::Zeroizing;
@@ -91,7 +91,10 @@ pub const INJECT_DROPPED: i32 = -11;
 
 /// Bounded inject queue: `readPackets` must never block, so a full queue
 /// drops (and counts) instead of applying backpressure to the system.
-const INJECT_QUEUE_CAPACITY: usize = 512;
+// 256 packets (~350 KB worst case) is plenty of burst absorption for a
+// single pending send; the extension lives under a ~50 MB jetsam cap, so
+// queue memory is budgeted tightly.
+const INJECT_QUEUE_CAPACITY: usize = 256;
 /// Startup handshake budget. MASQUE connect + endpoint race normally
 /// finishes in seconds; the extension's startTunnel completion waits on us.
 const START_TIMEOUT: Duration = Duration::from_secs(60);
@@ -160,6 +163,74 @@ static INJECT: OnceLock<InjectSlot> = OnceLock::new();
 /// transport to recover (re-dial / rebind) without owning the runtime.
 static MONITOR: OnceLock<Mutex<Option<(u64, ManagedTunnelMonitor)>>> = OnceLock::new();
 static PHASE: OnceLock<Mutex<String>> = OnceLock::new();
+/// Transport reconnect count as last observed by the pump health tick,
+/// plus the most recent pump/transport error. Surfaced in the snapshot
+/// so the main app can show/export why the tunnel restarted.
+static RECONNECT_COUNT: AtomicU64 = AtomicU64::new(0);
+/// File the panic hook appends to (extension container, set via
+/// `usque_ios_set_diag_path`). Release builds use panic=abort, so any
+/// panic -- transport hot path, FFI boundary, tokio task -- kills the
+/// whole extension process; the hook is the last code that runs and
+/// this file is how the next instance proves it was a panic.
+static DIAG_PATH: OnceLock<Mutex<Option<std::path::PathBuf>>> = OnceLock::new();
+static LAST_PANIC: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+static PANIC_HOOK_INSTALLED: std::sync::Once = std::sync::Once::new();
+
+fn install_panic_hook() {
+    PANIC_HOOK_INSTALLED.call_once(|| {
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let payload = if let Some(text) = info.payload().downcast_ref::<&str>() {
+                (*text).to_owned()
+            } else if let Some(text) = info.payload().downcast_ref::<String>() {
+                text.clone()
+            } else {
+                "non-string panic payload".to_owned()
+            };
+            let location = info
+                .location()
+                .map(|loc| format!("{}:{}:{}", loc.file(), loc.line(), loc.column()))
+                .unwrap_or_else(|| "unknown location".to_owned());
+            let thread = std::thread::current()
+                .name()
+                .unwrap_or("<unnamed>")
+                .to_owned();
+            let line = format!("[panic] thread={thread} at {location}: {payload}");
+            if let Ok(mut slot) = LAST_PANIC.get_or_init(|| Mutex::new(None)).lock() {
+                *slot = Some(line.clone());
+            }
+            if let Ok(slot) = DIAG_PATH.get_or_init(|| Mutex::new(None)).lock()
+                && let Some(path) = slot.as_ref()
+            {
+                use std::io::Write as _;
+                if let Ok(mut file) = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(path)
+                {
+                    let _ = writeln!(file, "{line}");
+                    let _ = file.flush();
+                }
+            }
+            previous(info);
+        }));
+    });
+}
+
+/// Sets the panic-hook log file. Call from the extension before
+/// `usque_ios_start` with a path in its own container.
+///
+/// # Safety
+/// `path` must be a valid NUL-terminated UTF-8 string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn usque_ios_set_diag_path(path: *const c_char) {
+    install_panic_hook();
+    if let Ok(path) = unsafe { read_c_string(path, "path") }
+        && let Ok(mut slot) = DIAG_PATH.get_or_init(|| Mutex::new(None)).lock()
+    {
+        *slot = Some(std::path::PathBuf::from(path.as_str()));
+    }
+}
 static CONNECTED_AT: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
 
 // Packet-pump counters for `usque_ios_snapshot_json`. Reset on each start.
@@ -267,6 +338,15 @@ impl Callbacks {
             // Swift copies before returning.
             unsafe { callback(self.context, packet.as_ptr(), packet.len()) };
         }
+    }
+
+    /// Diagnostic event for the provider's persisted event ring
+    /// (phase "diag" is not a lifecycle phase; Swift routes it to
+    /// the log instead of the tunnel state machine).
+    fn send_diag(&self, message: &str) {
+        self.send_status(
+            &serde_json::json!({ "phase": "diag", "message": message }).to_string(),
+        );
     }
 
     fn send_status(&self, json: &str) {
@@ -1001,18 +1081,72 @@ async fn run_engine(
     // the runtime itself is gone). A successful send or receive resets
     // the counter.
     const MAX_CONSECUTIVE_SEND_FAILURES: u32 = 200;
+    // Receive errors get the same tolerance as send errors. Previously a
+    // single receive error broke the pump, reported phase "error", and
+    // the Swift side cancelled the whole VPN: icon gone, on-demand
+    // relaunched the extension -- the "using it, then it drops and
+    // reconnects" cycle. During a transport re-dial (path change, NAT
+    // rebinding, server-side session expiry) a receive error is
+    // transient; only a sustained run (120 x 250 ms backoff = ~30 s) or
+    // TunnelClosed is terminal.
+    const MAX_CONSECUTIVE_RECEIVE_FAILURES: u32 = 120;
+    // A pending send with no deadline can stall the uplink forever on a
+    // silently dead QUIC path (icon present, no traffic, inject queue
+    // dropping). Drop the packet and ask for recovery instead.
+    const SEND_DEADLINE: Duration = Duration::from_secs(15);
     let recovery_monitor = tunnel.underlay_monitor();
     let mut consecutive_send_failures: u32 = 0;
+    let mut consecutive_receive_failures: u32 = 0;
+    let mut pending_send_deadline: Option<tokio::time::Instant> = None;
+    // Health tick, mirroring Android's 1 s session tick (5 s here: the
+    // extension is memory/energy constrained and the transport recovers
+    // on its own timers). Without it the pump never observed
+    // Reconnecting/Failed: phase stayed "connected" while the session
+    // was dead, and a terminal transport failure only surfaced when a
+    // packet happened to fail.
+    let mut health_tick = tokio::time::interval(Duration::from_secs(5));
+    health_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut reported_phase = "connected".to_owned();
     loop {
         tokio::select! {
             biased;
             _ = cancellation.cancelled() => break,
+            _ = health_tick.tick() => {
+                let (phase, reconnect_count) = match tunnel.health() {
+                    RuntimeHealth::Connected { reconnect_count, .. } => {
+                        ("connected", reconnect_count)
+                    }
+                    RuntimeHealth::Connecting { .. } => ("reconnecting", 0),
+                    RuntimeHealth::Reconnecting { reconnect_count, reason, .. } => {
+                        set_last_error(format!("reconnecting: {reason}"));
+                        ("reconnecting", reconnect_count)
+                    }
+                    RuntimeHealth::Failed { reconnect_count, message, .. } => {
+                        RECONNECT_COUNT.store(u64::from(reconnect_count), Ordering::Relaxed);
+                        set_last_error(format!("transport failed: {message}"));
+                        failure = Some(format!("transport failed: {message}"));
+                        break;
+                    }
+                };
+                RECONNECT_COUNT.store(u64::from(reconnect_count), Ordering::Relaxed);
+                if phase != reported_phase {
+                    reported_phase = phase.to_owned();
+                    set_phase(phase);
+                    if !cancellation.is_cancelled() {
+                        callbacks.send_status(
+                            &serde_json::json!({ "phase": phase }).to_string(),
+                        );
+                    }
+                }
+            }
             result = async { pending_send.as_mut().expect("guarded").await }, if pending_send.is_some() => {
                 pending_send = None;
+                pending_send_deadline = None;
                 match result {
                     Ok(()) => consecutive_send_failures = 0,
                     Err(error) => {
                         consecutive_send_failures += 1;
+                        set_last_error(format!("send: {error}"));
                         if matches!(error, usque_transport::TransportError::TunnelClosed)
                             || consecutive_send_failures >= MAX_CONSECUTIVE_SEND_FAILURES
                         {
@@ -1020,10 +1154,35 @@ async fn run_engine(
                             break;
                         }
                         if consecutive_send_failures == 1 {
+                            callbacks.send_diag(&format!(
+                                "first send failure, recovery requested: {error}"
+                            ));
                             recovery_monitor.request_recovery();
                         }
                     }
                 }
+            }
+            _ = async {
+                match pending_send_deadline {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending::<()>().await,
+                }
+            }, if pending_send.is_some() => {
+                // Send never completed: drop the packet, recover.
+                pending_send = None;
+                pending_send_deadline = None;
+                consecutive_send_failures += 1;
+                set_last_error("send deadline exceeded; packet dropped, recovery requested".to_owned());
+                if consecutive_send_failures == 1 {
+                    callbacks.send_diag(
+                        "send deadline exceeded; packet dropped, recovery requested",
+                    );
+                }
+                if consecutive_send_failures >= MAX_CONSECUTIVE_SEND_FAILURES {
+                    failure = Some("send deadline exceeded repeatedly".to_owned());
+                    break;
+                }
+                recovery_monitor.request_recovery();
             }
             packet = inject_rx.recv(), if pending_send.is_none() => {
                 match packet {
@@ -1031,6 +1190,8 @@ async fn run_engine(
                         TX_BYTES.fetch_add(packet.len() as u64, Ordering::Relaxed);
                         TX_PACKETS.fetch_add(1, Ordering::Relaxed);
                         pending_send = Some(Box::pin(tun_io.start_send_owned_packet(packet)));
+                        pending_send_deadline =
+                            Some(tokio::time::Instant::now() + SEND_DEADLINE);
                     }
                     None => break,
                 }
@@ -1039,6 +1200,7 @@ async fn run_engine(
                 match received {
                     Ok(packet) => {
                         consecutive_send_failures = 0;
+                        consecutive_receive_failures = 0;
                         RX_BYTES.fetch_add(packet.len() as u64, Ordering::Relaxed);
                         RX_PACKETS.fetch_add(1, Ordering::Relaxed);
                         // After a stop the Swift context may already be
@@ -1049,8 +1211,28 @@ async fn run_engine(
                         }
                     }
                     Err(error) => {
-                        failure = Some(format!("receive: {error}"));
-                        break;
+                        consecutive_receive_failures += 1;
+                        set_last_error(format!("receive: {error}"));
+                        if matches!(error, usque_transport::TransportError::TunnelClosed)
+                            || consecutive_receive_failures
+                                >= MAX_CONSECUTIVE_RECEIVE_FAILURES
+                        {
+                            failure = Some(format!("receive: {error}"));
+                            break;
+                        }
+                        if consecutive_receive_failures == 1 {
+                            callbacks.send_diag(&format!(
+                                "first receive failure, recovery requested: {error}"
+                            ));
+                            recovery_monitor.request_recovery();
+                        } else if consecutive_receive_failures % 30 == 0 {
+                            callbacks.send_diag(&format!(
+                                "receive still failing ({consecutive_receive_failures} consecutive): {error}"
+                            ));
+                        }
+                        // Back off so a persistently erroring receive
+                        // does not busy-spin a CPU in the extension.
+                        tokio::time::sleep(Duration::from_millis(250)).await;
                     }
                 }
             }
@@ -1073,6 +1255,9 @@ async fn run_engine(
         let may_callback = engine_is_running(generation);
         match failure {
             Some(error) => {
+                if may_callback {
+                    callbacks.send_diag(&format!("pump terminal failure: {error}"));
+                }
                 set_phase("error");
                 if may_callback {
                     callbacks.send_status(
@@ -1114,6 +1299,7 @@ pub unsafe extern "C" fn usque_ios_start(
     status_cb: StatusCallback,
     context: *mut c_void,
 ) -> i32 {
+    install_panic_hook();
     let config = match unsafe { read_c_string(config_json, "config_json") } {
         Ok(config) => config,
         Err(message) => {
@@ -1191,6 +1377,11 @@ pub unsafe extern "C" fn usque_ios_start(
             // mostly cost stack pages against the extension ceiling.
             let runtime = tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
+                // Jetsam budget: default 2 MiB worker stacks and a
+                // 512-thread blocking pool are desktop defaults.
+                // Touched stack pages count toward phys_footprint.
+                .thread_stack_size(512 * 1024)
+                .max_blocking_threads(4)
                 .enable_all()
                 .build();
             match runtime {
@@ -1402,6 +1593,15 @@ fn snapshot_json(running: bool) -> String {
         "rx_packets": RX_PACKETS.load(Ordering::Relaxed),
         "dropped_packets": DROPPED_PACKETS.load(Ordering::Relaxed),
         "network_changes": NETWORK_CHANGES.load(Ordering::Relaxed),
+        "reconnect_count": RECONNECT_COUNT.load(Ordering::Relaxed),
+        "last_error": LAST_ERROR
+            .get()
+            .and_then(|slot| slot.lock().ok())
+            .and_then(|slot| slot.clone()),
+        "last_panic": LAST_PANIC
+            .get()
+            .and_then(|slot| slot.lock().ok())
+            .and_then(|slot| slot.clone()),
     })
     .to_string()
 }

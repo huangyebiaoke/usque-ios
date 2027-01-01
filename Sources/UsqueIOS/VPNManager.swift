@@ -561,6 +561,65 @@ final class VPNManager: ObservableObject {
         await notePollFailure(failures.joined(separator: "；"))
     }
 
+    /// Last extension memory reading from the 1 s snapshot poll, kept
+    /// even after the extension dies so a jetsam kill still leaves a
+    /// waterline to report.
+    @Published private(set) var lastExtensionMemoryMB: Int?
+    /// Last physical-footprint reading (the jetsam-relevant figure).
+    @Published private(set) var lastExtensionPhysMB: Int?
+    @Published private(set) var diagnosticsText: String?
+    /// Set when snapshot polls observe the extension session/pid
+    /// change under a live VPN: proof of an extension restart, with
+    /// wall time. Persisted so it survives app relaunch.
+    private var extensionRestartNote: String? =
+        UserDefaults.standard.string(forKey: "diagExtensionRestartNote")
+    private var lastPersistedPollAt = Date.distantPast
+
+    /// Fetch the extension diagnostic bundle (event ring, memory,
+    /// snapshot with reconnect count / last error) over the same
+    /// channels as the snapshot poll. Result lands in
+    /// `diagnosticsText` for display/copy in the UI.
+    func fetchDiagnostics() async {
+        var failures: [String] = []
+        var data = await Self.fetchLoopbackSnapshot(
+            message: "diagnostics", reporting: &failures)
+        if data == nil {
+            data = await fetchAppMessageSnapshot(
+                message: "diagnostics", reporting: &failures)
+        }
+        var lines: [String] = []
+        lines.append("VPN 状态: \(statusText)")
+        if let lastExtensionMemoryMB {
+            lines.append("扩展内存(最后读数): \(lastExtensionMemoryMB) MB / ~50 MB")
+        }
+        if let lastExtensionPhysMB {
+            lines.append("扩展物理足迹 phys(最后读数, jetsam 看这个): \(lastExtensionPhysMB) MB / ~50 MB")
+        }
+        if let extensionRestartNote {
+            lines.append("主 App 观测到的扩展重启: \(extensionRestartNote)")
+        }
+        if let pollAt = UserDefaults.standard.object(
+                forKey: "diagLastPollAt") as? Date,
+           let pollJSON = UserDefaults.standard.string(
+                forKey: "diagLastPollJSON") {
+            lines.append("主 App 最后一次成功轮询: \(pollAt) \(pollJSON)")
+        }
+        if let snapshot {
+            lines.append("引擎阶段: \(snapshot.phase) 运行时长: \(snapshot.uptimeSeconds)s")
+            lines.append("重连次数: \(snapshot.reconnectCount ?? 0) 丢包: \(snapshot.droppedPackets) 网络变化: \(snapshot.networkChanges)")
+            if let lastError = snapshot.lastError {
+                lines.append("最近错误: \(lastError)")
+            }
+        }
+        if let data, let text = String(data: data, encoding: .utf8) {
+            lines.append(text)
+        } else {
+            lines.append("扩展诊断获取失败: \(failures.joined(separator: "；"))")
+            lines.append("(扩展进程可能已死: 若刚发生图标消失, 上面的内存读数是死前水位)")
+        }
+        diagnosticsText = lines.joined(separator: "\n")
+    }
+
     /// Decode + publish one snapshot payload. Returns false (and
     /// records why in snapshotError via the caller-visible failure
     /// list is not possible here, so it sets snapshotError directly
@@ -591,12 +650,44 @@ final class VPNManager: ObservableObject {
                 rxRate = Double(decoded.rxBytes &- previous.snapshot.rxBytes) / elapsed
             }
         }
+        // Extension restart detection: session id (or pid) changed
+        // while we believed the tunnel was up. Record + persist it;
+        // combined with the extension's own previous-session record
+        // this distinguishes process death from tunnel restart.
+        if let previous = previousSnapshot?.snapshot,
+           let oldSession = previous.extSessionId,
+           let newSession = decoded.extSessionId,
+           oldSession != newSession {
+            let note = "\(now) session \(oldSession.prefix(8))"
+                + "(pid \(previous.extPid ?? -1), 进程运行"
+                + "\(previous.extProcessUptimeSeconds ?? -1)s, phys"
+                + "\(previous.extPhysMB ?? -1)MB) -> \(newSession.prefix(8))"
+                + "(pid \(decoded.extPid ?? -1))"
+            extensionRestartNote = note
+            UserDefaults.standard.set(
+                note, forKey: "diagExtensionRestartNote")
+        }
         previousSnapshot = (decoded, now)
         snapshot = decoded
+        if let memory = decoded.extMemoryMB {
+            lastExtensionMemoryMB = memory
+        }
+        if let phys = decoded.extPhysMB {
+            lastExtensionPhysMB = phys
+        }
+        // Persist the last successful poll (throttled): if the
+        // extension dies while the app is backgrounded/suspended,
+        // this is the final waterline the app saw.
+        if now.timeIntervalSince(lastPersistedPollAt) >= 5,
+           let text = String(data: data, encoding: .utf8) {
+            lastPersistedPollAt = now
+            UserDefaults.standard.set(now, forKey: "diagLastPollAt")
+            UserDefaults.standard.set(text, forKey: "diagLastPollJSON")
+        }
         return true
     }
 
-    private func fetchAppMessageSnapshot(reporting failures: inout [String]) async -> Data? {
+    private func fetchAppMessageSnapshot(message: String = "snapshot", reporting failures: inout [String]) async -> Data? {
         guard let manager else {
             failures.append("VPN 配置未加载")
             return nil
@@ -608,7 +699,7 @@ final class VPNManager: ObservableObject {
         let result: SnapshotPollResult = await withCheckedContinuation { continuation in
             let gate = ResumeOnceGate(continuation)
             do {
-                try session.sendProviderMessage(Data("snapshot".utf8)) { response in
+                try session.sendProviderMessage(Data(message.utf8)) { response in
                     if let response {
                         gate.resume(returning: .data(response))
                     } else {
@@ -664,7 +755,7 @@ final class VPNManager: ObservableObject {
     /// settings; NWConnection with requiredInterfaceType=.loopback
     /// cannot enter the tunnel. The server replies with bare JSON
     /// and closes; we read to EOF.
-    private static func fetchLoopbackSnapshot(reporting failures: inout [String]) async -> Data? {
+    private static func fetchLoopbackSnapshot(message: String = "snapshot", reporting failures: inout [String]) async -> Data? {
         let result: (Data?, String?) = await withCheckedContinuation { continuation in
             let gate = ResumeOnceGate(continuation)
             let parameters = NWParameters.tcp
@@ -681,7 +772,7 @@ final class VPNManager: ObservableObject {
             connection.stateUpdateHandler = { state in
                 switch state {
                 case .ready:
-                    connection.send(content: Data("snapshot\n".utf8),
+                    connection.send(content: Data((message + "\n").utf8),
                                     completion: .contentProcessed { _ in })
                     func receive() {
                         connection.receive(minimumIncompleteLength: 1,
